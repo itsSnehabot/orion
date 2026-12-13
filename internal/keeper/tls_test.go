@@ -216,12 +216,25 @@ var _ = Describe("the certificate of PostgreSQL", func() {
 		Expect(store.puts).To(Equal(2))
 	})
 
-	It("requests again when the signed certificate lacks a name it needs now", func() {
+	It("installs a signed certificate that lacks a name it needs now, and then requests one with it", func() {
+		// e.g. a proxy published its address between the request and pki sign: PostgreSQL mustn't wait for
+		// another pki sign, it starts with the names it has
 		Expect(p.updateCertificate(ctx, nil, now)).To(BeFalse())
 		sign(0)
+		Expect(p.updateCertificate(ctx, []string{"vip.example.org"}, now)).To(BeTrue())
+		Expect(p.currentCertificate()).NotTo(BeNil())
+		Expect(store.puts).To(Equal(1))
+
 		Expect(p.updateCertificate(ctx, []string{"vip.example.org"}, now)).To(BeFalse())
 		Expect(store.puts).To(Equal(2))
-		Expect(p.currentCertificate()).To(BeNil())
+		Expect(requestNames()).To(ContainElement("vip.example.org"))
+	})
+
+	It("requests again when the pending request lacks a name it needs now", func() {
+		Expect(p.updateCertificate(ctx, nil, now)).To(BeFalse())
+		Expect(p.updateCertificate(ctx, []string{"vip.example.org"}, now)).To(BeFalse())
+		Expect(store.puts).To(Equal(2))
+		Expect(requestNames()).To(ContainElement("vip.example.org"))
 	})
 
 	It("refuses a certificate for another key, and requests again", func() {
@@ -329,6 +342,22 @@ var _ = Describe("the certificate of PostgreSQL", func() {
 			p.pgReplSslMode = "verify-full"
 			expectSSL("verify-full", "")
 		})
+	})
+
+	It("adds the names of the spec and the addresses of the proxies", func() {
+		store.cd = smClusterData(smDB("db1", common.RolePrimary, cluster.NewDB))
+		store.cd.Cluster.Spec.PGTLSNames = []string{"db.example.org"}
+		store.proxies = cluster.ProxiesInfo{
+			"p2": {UID: "p2", Addresses: []string{"proxy2.example.org", "10.0.0.20"}},
+			"p1": {UID: "p1", Addresses: []string{"proxy1.example.org"}},
+			"p3": {UID: "p3"},
+		}
+		Expect(p.extraNames(ctx)).To(Equal([]string{"db.example.org", "proxy1.example.org", "proxy2.example.org",
+			"10.0.0.20"}))
+
+		p.updateCertificateAndReload(ctx)
+		Expect(requestNames()).To(ContainElements("db.example.org", "proxy1.example.org", "proxy2.example.org",
+			"10.0.0.20"))
 	})
 
 	DescribeTable("renewReason",

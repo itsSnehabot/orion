@@ -30,6 +30,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -357,12 +358,20 @@ func (p *PostgresKeeper) newCertificateRequest(ctx context.Context, requests con
 	})
 }
 
-// requestCovers returns true when the certificate request req is for key and has all names
-func requestCovers(req *cluster.CertificateRequest, key crypto.Signer, names []string) bool {
+// requestFor returns the names of the certificate request req when it is for key, and false when it isn't
+func requestFor(req *cluster.CertificateRequest, key crypto.Signer) ([]string, bool) {
+	if key == nil || req == nil {
+		return nil, false
+	}
 	request, sans, err := pki.ParsePostgresRequest(req.Request)
 	if err != nil || !sameKey(key, request.PublicKey) {
-		return false
+		return nil, false
 	}
+	return sans, true
+}
+
+// hasAll returns true when sans has all names
+func hasAll(sans, names []string) bool {
 	for _, name := range names {
 		if !slices.Contains(sans, name) {
 			return false
@@ -389,20 +398,26 @@ func (p *PostgresKeeper) updateCertificate(ctx context.Context, extraNames []str
 	if err != nil {
 		return false, fmt.Errorf("failed to get the certificate request: %w", err)
 	}
-	if key := p.requestKey(); key != nil && req != nil && requestCovers(req, key, names) {
-		if req.Pending() {
+	key := p.requestKey()
+	if sans, ours := requestFor(req, key); ours {
+		switch {
+		case req.Pending() && hasAll(sans, names):
 			logger.Debug().Str("reason", reason).Msg("the certificate request of PostgreSQL waits for pki sign")
 			return false, nil
-		}
-		leaf, chainErr := checkSignedChain(req.Chain, req.Root, key, now)
-		if chainErr == nil {
-			if err = p.installCertificate(req, key); err != nil {
-				return false, fmt.Errorf("failed to install the certificate of PostgreSQL: %w", err)
+		case !req.Pending():
+			// A signed certificate is installed even when a name came up after the request (e.g. a new proxy): it
+			// serves the names it has, and the next step requests one with the missing names. Throwing it away
+			// would keep PostgreSQL waiting for another pki sign.
+			leaf, chainErr := checkSignedChain(req.Chain, req.Root, key, now)
+			if chainErr == nil {
+				if err = p.installCertificate(req, key); err != nil {
+					return false, fmt.Errorf("failed to install the certificate of PostgreSQL: %w", err)
+				}
+				logger.Info().Time("notAfter", leaf.NotAfter).Msg("installed the signed certificate of PostgreSQL")
+				return true, nil
 			}
-			logger.Info().Time("notAfter", leaf.NotAfter).Msg("installed the signed certificate of PostgreSQL")
-			return true, nil
+			logger.Warn().AnErr(logging.KeyErr, chainErr).Msg("refused the certificate of PostgreSQL in the store")
 		}
-		logger.Warn().AnErr(logging.KeyErr, chainErr).Msg("refused the certificate of PostgreSQL in the store")
 	}
 	if err = p.newCertificateRequest(ctx, requests, names, now); err != nil {
 		return false, fmt.Errorf("failed to make a certificate request for PostgreSQL: %w", err)
@@ -412,6 +427,27 @@ func (p *PostgresKeeper) updateCertificate(ctx context.Context, extraNames []str
 	return false, nil
 }
 
+// extraNames returns the names of the certificate of PostgreSQL that the keeper can't detect: the names of the
+// cluster spec (pgTLSNames), and the addresses of the proxies, so clients can verify it through a proxy. A proxy
+// that is gone keeps its address in the current certificate: a missing name gets a new one, a removed one doesn't.
+func (p *PostgresKeeper) extraNames(ctx context.Context) []string {
+	_, logger := logging.GetLogComponent(ctx, logging.KeeperComponent)
+	var extra []string
+	if cd, _, err := p.e.GetClusterData(ctx); err == nil && cd != nil && cd.Cluster != nil {
+		extra = append(extra, cd.Cluster.Spec.PGTLSNames...)
+	}
+	proxies, err := p.e.GetProxiesInfo(ctx)
+	if err != nil {
+		logger.Warn().AnErr(logging.KeyErr, err).Msg("failed to get the addresses of the proxies for the certificate")
+	}
+	infos := proxies.ToSlice()
+	sort.Sort(infos)
+	for _, info := range infos {
+		extra = append(extra, info.Addresses...)
+	}
+	return extra
+}
+
 // updateCertificateAndReload runs updateCertificate with the extra names of the cluster spec, and reloads PostgreSQL
 // when it runs and got a new certificate
 func (p *PostgresKeeper) updateCertificateAndReload(ctx context.Context) {
@@ -419,11 +455,7 @@ func (p *PostgresKeeper) updateCertificateAndReload(ctx context.Context) {
 	if _, managed := p.certificateRequests(); !managed {
 		return
 	}
-	var extra []string
-	if cd, _, err := p.e.GetClusterData(ctx); err == nil && cd != nil && cd.Cluster != nil {
-		extra = cd.Cluster.Spec.PGTLSNames
-	}
-	installed, err := p.updateCertificate(ctx, extra, time.Now())
+	installed, err := p.updateCertificate(ctx, p.extraNames(ctx), time.Now())
 	if err != nil {
 		logger.Error().AnErr(logging.KeyErr, err).Msg("failed to update the certificate of PostgreSQL")
 		return
